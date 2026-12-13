@@ -32,7 +32,7 @@ public class MainActivity extends Activity {
   public void onServiceDisconnected(ComponentName n){remote=null;binding=false;update();}
  };
  @Override public void onCreate(Bundle b){super.onCreate(b);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);buildUI();
-  args=new Shizuku.UserServiceArgs(new ComponentName(this,BluetoothControl.class)).processNameSuffix("bluetooth").daemon(false).version(1);
+  args=new Shizuku.UserServiceArgs(new ComponentName(this,BluetoothControl.class)).processNameSuffix("bluetooth").daemon(false).version(2);
   Shizuku.addBinderReceivedListenerSticky(received);Shizuku.addBinderDeadListener(dead);Shizuku.addRequestPermissionResultListener(granted);
   if(!hasPermission())requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT},11);else loadDevice();prepare();
  }
@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
   add(root,button("إعداد الصلاحيات",PANEL,this::setup),4);
   restore=button("استعادة الاتصال التلقائي",PANEL,()->new AlertDialog.Builder(this).setMessage("استعادة الاتصال العادي؟").setPositiveButton("استعادة",(d,w)->operate(2)).setNegativeButton("إلغاء",null).show());add(root,restore,10);
   add(root,button("إعدادات البلوتوث",PANEL,()->startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS))),8);
-  add(root,text("قبل حذف التطبيق استعد الاتصال التلقائي. نسخة تجريبية 0.1",12,MUTED),10);
+  add(root,text("قبل حذف التطبيق استعد الاتصال التلقائي. نسخة تجريبية 0.2",12,MUTED),10);
  }
  private boolean hasPermission(){return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)==PackageManager.PERMISSION_GRANTED;}
  private BluetoothAdapter adapter(){BluetoothManager m=getSystemService(BluetoothManager.class);return m==null?null:m.getAdapter();}
