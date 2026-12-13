@@ -7,18 +7,56 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 public final class BluetoothControl extends IBluetoothControl.Stub {
  private final Context context;
- private final BluetoothAdapter adapter;
+ private BluetoothAdapter adapter;
+ private String adapterDiagnostic="not initialized";
  private static final int[] PROFILES={BluetoothProfile.A2DP,BluetoothProfile.HEADSET};
  public BluetoothControl(Context c){
-  HiddenApiBypass.addHiddenApiExemptions("Landroid/bluetooth/");
-  Context shell=c;try{shell=c.createPackageContext("com.android.shell",0);}catch(Exception ignored){}
-  context=shell;BluetoothManager m=shell.getSystemService(BluetoothManager.class);
-  adapter=m==null?BluetoothAdapter.getDefaultAdapter():m.getAdapter();
+  HiddenApiBypass.addHiddenApiExemptions("");
+  Context shell=c;
+  try{shell=c.createPackageContext("com.android.shell",0);}catch(Throwable ignored){}
+  context=shell;
+  initializeFramework();
+ }
+ private void initializeFramework(){
+  try{
+   Class<?> initializer=Class.forName("android.bluetooth.BluetoothFrameworkInitializer");
+   Class<?> manager=Class.forName("android.os.BluetoothServiceManager");
+   Object instance=manager.getDeclaredConstructor().newInstance();
+   initializer.getDeclaredMethod("setBluetoothServiceManager",manager).invoke(null,instance);
+  }catch(Throwable ignored){}
+  try{BluetoothAdapter.class.getMethod("disableBluetoothGetStateCache").invoke(null);}catch(Throwable ignored){}
+ }
+ private BluetoothAdapter resolveAdapter(){
+  if(adapter!=null)try{if(adapter.getState()==BluetoothAdapter.STATE_ON)return adapter;}catch(Throwable ignored){}
+  initializeFramework();
+  StringBuilder details=new StringBuilder("uid=").append(android.os.Process.myUid());
+  for(int attempt=0;attempt<3;attempt++){
+   for(int i=0;i<3;i++){
+    try{
+     BluetoothAdapter candidate=null;
+     if(i==0){
+      android.content.AttributionSource source=new android.content.AttributionSource.Builder(android.os.Process.myUid()).setPackageName("com.android.shell").build();
+      candidate=(BluetoothAdapter)BluetoothAdapter.class.getDeclaredMethod("createAdapter",android.content.AttributionSource.class).invoke(null,source);
+     }else if(i==1){
+      BluetoothManager m=(BluetoothManager)context.getSystemService(Context.BLUETOOTH_SERVICE);
+      if(m!=null)candidate=m.getAdapter();
+     }else candidate=BluetoothAdapter.getDefaultAdapter();
+     if(candidate==null){details.append("; tier ").append(i).append(" null");continue;}
+     int state=candidate.getState();
+     details.append("; tier ").append(i).append(" state=").append(state);
+     if(state==BluetoothAdapter.STATE_ON){adapterDiagnostic=details.toString();return candidate;}
+    }catch(Throwable e){while(e.getCause()!=null)e=e.getCause();details.append("; tier ").append(i).append(" ").append(e.getClass().getSimpleName()).append(":").append(e.getMessage());}
+   }
+   if(attempt<2)android.os.SystemClock.sleep(500);
+  }
+  adapterDiagnostic=details.toString();
+  return null;
  }
  private BluetoothDevice device(String addr){
-  if(adapter==null||!adapter.isEnabled())throw new IllegalStateException("Bluetooth off");
+  adapter=resolveAdapter();
+  if(adapter==null)throw new IllegalStateException("Cannot access Bluetooth service: "+adapterDiagnostic);
   BluetoothDevice d=adapter.getRemoteDevice(addr);
-  if(d.getBondState()!=BluetoothDevice.BOND_BONDED)throw new IllegalArgumentException("Not paired");
+  if(d.getBondState()!=BluetoothDevice.BOND_BONDED)throw new IllegalArgumentException("Not paired according to privileged service; "+adapterDiagnostic);
   return d;
  }
  private BluetoothProfile proxy(int id)throws Exception{
