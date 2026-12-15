@@ -8,6 +8,11 @@ import org.lsposed.hiddenapibypass.HiddenApiBypass;
 public final class BluetoothControl extends IBluetoothControl.Stub {
  private final Context context;
  private BluetoothAdapter adapter;
+ private final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor();
+ private String sessionAddress=null;
+ private boolean seenConnected=false;
+ private long sessionStart=0, disconnectedSince=0;
+ private String lastMonitorError="";
  private String adapterDiagnostic="not initialized";
  private static final int[] PROFILES={BluetoothProfile.A2DP,BluetoothProfile.HEADSET};
  public BluetoothControl(Context c){
@@ -16,13 +21,18 @@ public final class BluetoothControl extends IBluetoothControl.Stub {
   try{shell=c.createPackageContext("com.android.shell",0);}catch(Throwable ignored){}
   context=shell;
   initializeFramework();
+  timer.scheduleWithFixedDelay(this::monitor,2,2,TimeUnit.SECONDS);
  }
  private void initializeFramework(){
   try{
    Class<?> initializer=Class.forName("android.bluetooth.BluetoothFrameworkInitializer");
    Class<?> manager=Class.forName("android.os.BluetoothServiceManager");
-   Object instance=manager.getDeclaredConstructor().newInstance();
-   initializer.getDeclaredMethod("setBluetoothServiceManager",manager).invoke(null,instance);
+   java.lang.reflect.Constructor<?> constructor=manager.getDeclaredConstructor();
+   constructor.setAccessible(true);
+   Object instance=constructor.newInstance();
+   java.lang.reflect.Method setter=initializer.getDeclaredMethod("setBluetoothServiceManager",manager);
+   setter.setAccessible(true);
+   setter.invoke(null,instance);
   }catch(Throwable ignored){}
   try{BluetoothAdapter.class.getMethod("disableBluetoothGetStateCache").invoke(null);}catch(Throwable ignored){}
  }
@@ -80,19 +90,85 @@ public final class BluetoothControl extends IBluetoothControl.Stub {
  @Override public synchronized String status(String addr){
   long token=Binder.clearCallingIdentity();BluetoothProfile[] ps=new BluetoothProfile[2];
   try{BluetoothDevice d=device(addr);boolean connected=false,connecting=false,blocked=true,allowed=true;
-   for(int i=0;i<2;i++){ps[i]=proxy(PROFILES[i]);int s=ps[i].getConnectionState(d),p=policy(ps[i],d);connected|=s==2;connecting|=s==1;blocked&=p==0;allowed&=p==100;}
-   return "OK|"+(connected?"CONNECTED":connecting?"CONNECTING":"DISCONNECTED")+"|"+(blocked?"BLOCKED":allowed?"ALLOWED":"MIXED");
+   for(int i=0;i<2;i++){ps[i]=proxy(PROFILES[i]);int s=ps[i].getConnectionState(d),p=policy(ps[i],d);connected|=s==2;connecting|=s==1||s==3;blocked&=p==0;allowed&=p==100;}
+   return "OK|"+(connected?"CONNECTED":connecting?"CONNECTING":"DISCONNECTED")+"|"+(blocked?"BLOCKED":allowed?"ALLOWED":"MIXED")+"|"+(addr.equals(sessionAddress)?"TEMP":"NORMAL")+"|"+lastMonitorError;
   }catch(Throwable e){return error(e);}finally{close(ps);Binder.restoreCallingIdentity(token);}
  }
- @Override public synchronized String setMode(String addr,int mode){
+ private void resetSession(){sessionAddress=null;seenConnected=false;sessionStart=0;disconnectedSince=0;}
+ private String applyMode(String addr,int mode){
   long token=Binder.clearCallingIdentity();BluetoothProfile[] ps=new BluetoothProfile[2];int[] old=new int[2];boolean[] changed=new boolean[2];BluetoothDevice d=null;
-  try{if(mode<0||mode>2)throw new IllegalArgumentException("Unknown mode");d=device(addr);
+  try{
+   if(mode<0||mode>2)throw new IllegalArgumentException("Unknown mode");
+   d=device(addr);
    for(int i=0;i<2;i++){ps[i]=proxy(PROFILES[i]);old[i]=policy(ps[i],d);}
    for(int i=0;i<2;i++){changed[i]=true;set(ps[i],d,mode==0?0:100);}
-   if(mode==1){try{BluetoothDevice.class.getMethod("connect").invoke(d);}catch(NoSuchMethodException ignored){}}
+   if(mode==0){
+    for(BluetoothProfile profile:ps){
+     if(profile.getConnectionState(d)!=BluetoothProfile.STATE_DISCONNECTED){
+      try{profile.getClass().getMethod("disconnect",BluetoothDevice.class).invoke(profile,d);}catch(NoSuchMethodException ignored){}
+     }
+    }
+   }else if(mode==1){
+    try{BluetoothDevice.class.getMethod("connect").invoke(d);}catch(NoSuchMethodException ignored){}
+   }
    return "OK|REQUESTED";
-  }catch(Throwable e){boolean restored=true;if(d!=null)for(int i=0;i<2;i++)if(changed[i])try{set(ps[i],d,old[i]==0?0:100);}catch(Throwable ignored){restored=false;}return error(e)+(restored?"":"; rollback incomplete");}
-  finally{close(ps);Binder.restoreCallingIdentity(token);}
+  }catch(Throwable e){
+   boolean restored=true;
+   if(mode!=0&&d!=null)for(int i=0;i<2;i++)if(changed[i])try{set(ps[i],d,old[i]==0?0:100);}catch(Throwable ignored){restored=false;}
+   return error(e)+(mode==0?"; block may be partial":restored?"":"; rollback incomplete");
+  }finally{close(ps);Binder.restoreCallingIdentity(token);}
  }
- @Override public void destroy(){System.exit(0);}
+ @Override public synchronized String setMode(String addr,int mode){
+  if(sessionAddress!=null&&!sessionAddress.equals(addr))return "ERROR|Finish the current session before choosing another device";
+  lastMonitorError="";
+  if(mode==1){
+   // Arm the monitor BEFORE allowing connection, so failed requests also get re-blocked.
+   sessionAddress=addr;sessionStart=android.os.SystemClock.elapsedRealtime();seenConnected=false;disconnectedSince=0;
+   String result=applyMode(addr,mode);
+   if(!result.startsWith("OK|")){
+    String safe=applyMode(addr,0);
+    if(safe.startsWith("OK|"))resetSession();
+    else lastMonitorError=safe;
+   }
+   return result;
+  }
+  String result=applyMode(addr,mode);
+  if(result.startsWith("OK|"))resetSession();
+  return result;
+ }
+ private synchronized void monitor(){
+  if(sessionAddress==null)return;
+  try{
+   String addr=sessionAddress;
+   long now=android.os.SystemClock.elapsedRealtime();
+   String r=status(addr);
+   if(!r.startsWith("OK|")){
+    lastMonitorError=r;
+    // If the radio is off or inaccessible, retry after it becomes available.
+    if(now-sessionStart>35000){
+     String safe=applyMode(addr,0);
+     if(safe.startsWith("OK|")){resetSession();lastMonitorError="";}else lastMonitorError=safe;
+    }
+    return;
+   }
+   lastMonitorError="";
+   String[] fields=r.split("\\|",5);
+   String connection=fields[1];
+   if("CONNECTED".equals(connection)){seenConnected=true;disconnectedSince=0;return;}
+   if("CONNECTING".equals(connection)&&now-sessionStart<35000){disconnectedSince=0;return;}
+   if(disconnectedSince==0)disconnectedSince=now;
+   boolean finished=(seenConnected&&now-disconnectedSince>=3000)||(!seenConnected&&now-sessionStart>=35000);
+   if(!finished)return;
+   String safe=applyMode(addr,0);
+   if(safe.startsWith("OK|")){
+    String check=status(addr);
+    if(check.startsWith("OK|DISCONNECTED|BLOCKED")){resetSession();lastMonitorError="";}
+    else lastMonitorError="Block not verified: "+check;
+   }else lastMonitorError=safe;
+  }catch(Throwable e){lastMonitorError=error(e);}
+ }
+ @Override public synchronized void destroy(){
+  if(sessionAddress!=null)try{applyMode(sessionAddress,0);}catch(Throwable ignored){}
+  timer.shutdownNow();System.exit(0);
+ }
 }
